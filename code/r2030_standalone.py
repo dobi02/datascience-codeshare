@@ -3,6 +3,7 @@ from __future__ import annotations
 import sys
 import warnings
 import time
+import argparse
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -12,10 +13,12 @@ from lightgbm import LGBMRegressor
 from sklearn.metrics import mean_absolute_error, mean_squared_log_error, r2_score
 
 # Paths
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DATA_ROOT = PROJECT_ROOT / "processed_data"
 SPLIT_ROOT = PROJECT_ROOT / "output" / "faf4_faf5_fixed_year_splits"
 RESULT_ROOT = PROJECT_ROOT / "output" / "faf4_faf5_3yr_tuning_round2030_building_permits"
+FUTURE_OUTPUT_ROOT = Path(r"C:\Users\dobi\Desktop\study\result")
+FUTURE_YEARS = [2027]
 
 # Warnings
 warnings.filterwarnings("ignore", category=pd.errors.PerformanceWarning)
@@ -29,6 +32,26 @@ ROUTE = ["origin", "destination"]
 SPLITS = ["split_1", "split_2", "split_3"]
 WEIGHTS = {"split_1": 0.2, "split_2": 0.3, "split_3": 0.5}
 GROUPS = ["ag_food", "bulk", "chemicals", "fuel", "manufactured", "other"]
+SPLIT_YEAR_PARTS: dict[str, dict[str, list[int]]] = {
+    "split_1": {
+        "train": list(range(2012, 2019)),
+        "context": [2019],
+        "val": [2021],
+        "test": [2022],
+    },
+    "split_2": {
+        "train": list(range(2012, 2020)),
+        "context": [2020],
+        "val": [2022],
+        "test": [2023],
+    },
+    "split_3": {
+        "train": list(range(2012, 2021)),
+        "context": [2021],
+        "val": [2023],
+        "test": [2024],
+    },
+}
 
 FOCUS_COMMODITIES = ["Natural sands", "Gravel", "Cereal grains", "Logs", "Fuel oils", "Gasoline", "Coal"]
 FOCUS_BULK = ["Natural sands", "Gravel", "Coal"]
@@ -1298,6 +1321,273 @@ def wboard(rows):
     return pd.DataFrame(out).sort_values(["dataset", "weighted_rmse"]).reset_index(drop=True)
 
 
+DETAIL_COLUMNS = ["origin", "destination", "commodity", "distance_band", "year", "tons", "value", "tmiles"]
+TARGET_COLUMNS = ["origin", "destination", "year", "tons"]
+COMMODITY_TARGET_COLUMNS = ["origin", "destination", "commodity", "year", "tons"]
+
+
+def build_split_frames(df: pd.DataFrame) -> dict[str, dict[str, pd.DataFrame]]:
+    missing = sorted(set(DETAIL_COLUMNS) - set(df.columns))
+    if missing:
+        raise ValueError(f"Missing required columns: {missing}")
+
+    source = df.copy()
+    source["year"] = source["year"].astype(int)
+    out = {}
+    for split, parts in SPLIT_YEAR_PARTS.items():
+        split_frames = {}
+        for part, years in parts.items():
+            part_df = source[source["year"].isin(years)].copy()
+            if part in {"val", "test"}:
+                split_frames[part] = (
+                    part_df.groupby(["origin", "destination", "year"], as_index=False)["tons"]
+                    .sum()[TARGET_COLUMNS]
+                )
+                split_frames[f"{part}_commodity"] = (
+                    part_df.groupby(["origin", "destination", "commodity", "year"], as_index=False)["tons"]
+                    .sum()[COMMODITY_TARGET_COLUMNS]
+                )
+            else:
+                split_frames[part] = part_df[DETAIL_COLUMNS]
+        out[split] = split_frames
+    return out
+
+
+def select_validation_rules(all_data, state_year, national, state_ext, nat_ext, mig_ext, inc_ext, coal_elec_ext, hdd_ext, bp_ext):
+    val_cands = {}
+    val_base_sse = {}
+    val_params = {}
+    selected = {}
+    sel_log = []
+
+    print("=" * 60)
+    print("  VALIDATION RULE SELECTION")
+    print("=" * 60)
+    for split in SPLITS:
+        t0 = time.time()
+        raw = all_data[split]
+        vy = int(raw["val"]["year"].iloc[0])
+
+        train_all = add_large_route_features(training_commodity_frame(raw["train"], state_year, national))
+        pred_all = add_large_route_features(commodity_frame(raw["train"], raw["val_commodity"][ENTITY], vy, state_year, national))
+        train_all = add_external_features(train_all, raw["train"], vy, state_ext, nat_ext, mig_ext, inc_ext, coal_elec_ext, hdd_ext, bp_ext)
+        pred_all = add_external_features(pred_all, raw["train"], vy, state_ext, nat_ext, mig_ext, inc_ext, coal_elec_ext, hdd_ext, bp_ext)
+
+        cands = {}
+        cand_params = {}
+
+        bp = pred_all[ENTITY + ["commodity_group", "base_comm_pred"]].rename(columns={"base_comm_pred": "pred"})
+        cands["base_median3"] = bp
+        val_base_sse[split] = comm_sse(raw["val_commodity"], bp)
+
+        ca = select_comm_anchor(raw["train"])
+        cands["comm_anchor"] = build_comm_pred(raw["train"], raw["val_commodity"][ENTITY], vy, ca)
+        cands["route_median_share"] = build_route_median_share_pred(raw["train"], raw["val_commodity"][ENTITY], vy)
+        cands["route_wmean_share"] = build_route_wmean_share_pred(raw["train"], raw["val_commodity"][ENTITY], vy)
+        cands["route_median5_share"] = build_route_median5_share_pred(raw["train"], raw["val_commodity"][ENTITY], vy)
+
+        precomputed = _precompute_entity_anchors(raw["train"])
+        state_biases, route_biases = compute_biases(raw["train"], precomputed)
+        for comm in state_biases:
+            for alpha in [0.10, 0.25, 0.50]:
+                for gate in ["all", "large_routes"]:
+                    name = f"st_{comm}_a{alpha:.2f}_{gate}"
+                    cp = build_state_pred(bp, comm, alpha, gate, state_biases)
+                    if cp is not None and not cp.empty:
+                        cands[name] = cp
+                        cand_params[name] = ("st", comm, alpha, gate)
+        for comm in route_biases:
+            for alpha in [0.20, 0.50]:
+                for gate in ["recurring", "large_recurring"]:
+                    name = f"rt_{comm}_a{alpha:.2f}_{gate}"
+                    cp = build_route_pred(bp, comm, alpha, gate, route_biases)
+                    if cp is not None and not cp.empty:
+                        cands[name] = cp
+                        cand_params[name] = ("rt", comm, alpha, gate)
+
+        raw_resid = fit_lgb(train_all, pred_all)
+        for gn in ["all", "large_route05"]:
+            g = gate_arr(pred_all, gn)
+            for sh in [0.05, 0.08, 0.10]:
+                cands[f"lgb_{gn}_sh{sh:.2f}"] = apply_lgb(pred_all, raw_resid, sh, g)
+
+        val_cands[split] = cands
+        val_params[split] = cand_params
+
+        cb = {}
+        bs = val_base_sse[split]
+        for comm in sorted(raw["val_commodity"]["commodity"].unique()):
+            bv = bs.get(comm, 1e12)
+            best, best_s = "base_median3", bv
+            for nm, cp in cands.items():
+                if nm == "base_median3":
+                    continue
+                m = cp["commodity"].eq(comm)
+                if not m.any():
+                    continue
+                actual = raw["val_commodity"].loc[raw["val_commodity"]["commodity"].eq(comm), "tons"].to_numpy(float)
+                pred = cp.loc[m, "pred"].to_numpy(float).clip(min=0.0)
+                s = float(np.square(actual - pred).sum())
+                if s < best_s:
+                    best_s = s
+                    best = nm
+            cb[comm] = best
+            if best != "base_median3" and bv > 0:
+                sel_log.append({
+                    "split": split,
+                    "commodity": comm,
+                    "candidate": best,
+                    "base_sse": round(bv, 2),
+                    "selected_sse": round(best_s, 2),
+                    "imp_pct": round((bv - best_s) / bv * 100, 2),
+                })
+        selected[split] = cb
+        changed = sum(1 for v in cb.values() if v != "base_median3")
+        print(f"  {split}: selected {changed}/{len(cb)} non-base commodity rules, {time.time()-t0:.1f}s")
+
+    return selected, val_params, pd.DataFrame(sel_log)
+
+
+def future_target_entities(history: pd.DataFrame, target_year: int) -> pd.DataFrame:
+    years = [target_year - 5, target_year - 4, target_year - 3]
+    frame = (
+        history[history["year"].isin(years)]
+        .groupby(ENTITY, as_index=False)["tons"]
+        .sum()
+    )
+    frame = frame[frame["tons"].gt(0.0)]
+    return frame[ENTITY].drop_duplicates().reset_index(drop=True)
+
+
+def build_future_candidates(history, target_entities, target_year, selected_for_split, val_params_for_split,
+                            state_year, national, state_ext, nat_ext, mig_ext, inc_ext, coal_elec_ext, hdd_ext, bp_ext):
+    hist_cut = history[history["year"].le(target_year - 3)].copy()
+    train_all = add_large_route_features(training_commodity_frame(hist_cut, state_year, national))
+    pred_all = add_large_route_features(commodity_frame(hist_cut, target_entities[ENTITY], target_year, state_year, national))
+    train_all = add_external_features(train_all, hist_cut, target_year, state_ext, nat_ext, mig_ext, inc_ext, coal_elec_ext, hdd_ext, bp_ext)
+    pred_all = add_external_features(pred_all, hist_cut, target_year, state_ext, nat_ext, mig_ext, inc_ext, coal_elec_ext, hdd_ext, bp_ext)
+
+    bp = pred_all[ENTITY + ["commodity_group", "base_comm_pred"]].rename(columns={"base_comm_pred": "pred"})
+    cands = {
+        "base_median3": bp,
+        "comm_anchor": build_comm_pred(hist_cut, target_entities[ENTITY], target_year, select_comm_anchor(hist_cut)),
+        "route_median_share": build_route_median_share_pred(hist_cut, target_entities[ENTITY], target_year),
+        "route_wmean_share": build_route_wmean_share_pred(hist_cut, target_entities[ENTITY], target_year),
+        "route_median5_share": build_route_median5_share_pred(hist_cut, target_entities[ENTITY], target_year),
+    }
+
+    precomputed = _precompute_entity_anchors(hist_cut)
+    state_biases, route_biases = compute_biases(hist_cut, precomputed)
+    for name in set(selected_for_split.values()):
+        params = val_params_for_split.get(name)
+        if params is None:
+            continue
+        ctype, comm, alpha, gate = params
+        if ctype == "st":
+            cands[name] = build_state_pred(bp, comm, alpha, gate, state_biases)
+        elif ctype == "rt":
+            cands[name] = build_route_pred(bp, comm, alpha, gate, route_biases)
+
+    raw_resid = fit_lgb(train_all, pred_all)
+    for gn in ["all", "large_route05"]:
+        g = gate_arr(pred_all, gn)
+        for sh in [0.05, 0.08, 0.10]:
+            cands[f"lgb_{gn}_sh{sh:.2f}"] = apply_lgb(pred_all, raw_resid, sh, g)
+    return cands
+
+
+def apply_selected_rules(base_pred: pd.DataFrame, candidates: dict[str, pd.DataFrame], selected_for_split: dict[str, str]) -> pd.DataFrame:
+    stack = base_pred.copy()
+    applied = []
+    for comm, name in selected_for_split.items():
+        if name == "base_median3" or name not in candidates:
+            continue
+        cp = candidates[name]
+        cp_part = cp[cp["commodity"].eq(comm)][ENTITY + ["commodity_group", "pred"]].copy()
+        if cp_part.empty:
+            continue
+        stack = pd.concat([stack[~stack["commodity"].eq(comm)], cp_part], ignore_index=True)
+        applied.append({"commodity": comm, "candidate": name})
+    stack["pred"] = np.clip(np.nan_to_num(stack["pred"].to_numpy(float), nan=0.0, posinf=1e12, neginf=0.0), 0.0, None)
+    return stack, pd.DataFrame(applied)
+
+
+def run_future() -> None:
+    RESULT_ROOT.mkdir(parents=True, exist_ok=True)
+    FUTURE_OUTPUT_ROOT.mkdir(parents=True, exist_ok=True)
+    history = pd.read_csv(DATA_ROOT / "faf4_faf5_fixed.csv")
+    history["year"] = history["year"].astype(int)
+
+    state_year, national = load_external_state_year()
+    state_ext = load_state_external()
+    nat_ext = load_national_external()
+    mig_ext = load_migration_external()
+    inc_ext = load_income_external()
+    coal_elec_ext = load_coal_elec_external()
+    hdd_ext = load_hdd_external()
+    bp_ext = load_building_permits_external()
+    all_data = build_split_frames(history)
+
+    selected, val_params, sel_log = select_validation_rules(
+        all_data, state_year, national, state_ext, nat_ext, mig_ext, inc_ext, coal_elec_ext, hdd_ext, bp_ext
+    )
+    if not sel_log.empty:
+        sel_log.to_csv(RESULT_ROOT / "future_validation_rule_selection.csv", index=False)
+
+    rule_split = "split_3"
+    selected_for_split = selected[rule_split]
+    val_params_for_split = val_params[rule_split]
+
+    all_comm_preds = []
+    all_route_preds = []
+    all_applied = []
+
+    print("\n" + "=" * 60)
+    print("  FUTURE PREDICTION")
+    print("=" * 60)
+    for target_year in FUTURE_YEARS:
+        t0 = time.time()
+        target_entities = future_target_entities(history, target_year)
+        if target_entities.empty:
+            raise ValueError(f"No target entities available for {target_year}")
+
+        cands = build_future_candidates(
+            history, target_entities, target_year, selected_for_split, val_params_for_split,
+            state_year, national, state_ext, nat_ext, mig_ext, inc_ext, coal_elec_ext, hdd_ext, bp_ext,
+        )
+        pred, applied = apply_selected_rules(cands["base_median3"], cands, selected_for_split)
+        pred.insert(0, "target_year", target_year)
+        pred.insert(1, "feature_cutoff_year", target_year - 3)
+        pred["rule_source_split"] = rule_split
+        pred = pred.rename(columns={"pred": "pred_tons"})
+
+        route_pred = (
+            pred.groupby(["target_year", "feature_cutoff_year", "origin", "destination"], as_index=False)["pred_tons"]
+            .sum()
+        )
+        route_pred["rule_source_split"] = rule_split
+
+        applied.insert(0, "target_year", target_year)
+        applied.insert(1, "feature_cutoff_year", target_year - 3)
+        applied["rule_source_split"] = rule_split
+
+        pred.to_csv(FUTURE_OUTPUT_ROOT / f"r2030_future_predictions_{target_year}.csv", index=False)
+        route_pred.to_csv(FUTURE_OUTPUT_ROOT / f"r2030_future_route_predictions_{target_year}.csv", index=False)
+        applied.to_csv(FUTURE_OUTPUT_ROOT / f"r2030_future_applied_rules_{target_year}.csv", index=False)
+
+        all_comm_preds.append(pred)
+        all_route_preds.append(route_pred)
+        all_applied.append(applied)
+        print(f"  {target_year}: entities={len(pred):,}, routes={len(route_pred):,}, applied_rules={len(applied):,}, {time.time()-t0:.1f}s")
+
+    if len(FUTURE_YEARS) > 1:
+        start_year, end_year = min(FUTURE_YEARS), max(FUTURE_YEARS)
+        pd.concat(all_comm_preds, ignore_index=True).to_csv(FUTURE_OUTPUT_ROOT / f"r2030_future_predictions_{start_year}_{end_year}.csv", index=False)
+        pd.concat(all_route_preds, ignore_index=True).to_csv(FUTURE_OUTPUT_ROOT / f"r2030_future_route_predictions_{start_year}_{end_year}.csv", index=False)
+        pd.concat(all_applied, ignore_index=True).to_csv(FUTURE_OUTPUT_ROOT / f"r2030_future_applied_rules_{start_year}_{end_year}.csv", index=False)
+    print(f"Saved future prediction CSVs to {FUTURE_OUTPUT_ROOT}")
+
+
 # ══════════════════════════════════════════════════════════════════
 # MAIN RUN
 # ══════════════════════════════════════════════════════════════════
@@ -1529,5 +1819,15 @@ def run():
             print(f"  {ct}: {cnt} selections")
 
 
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Run R2030 validation/test experiment or future prediction export.")
+    parser.add_argument("--future", action="store_true", help="Export 2025-2027 predictions using validation-selected rules.")
+    args = parser.parse_args()
+    if args.future:
+        run_future()
+    else:
+        run()
+
+
 if __name__ == "__main__":
-    run()
+    main()
